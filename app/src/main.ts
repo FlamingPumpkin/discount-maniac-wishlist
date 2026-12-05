@@ -1,11 +1,12 @@
-import { db, ready } from "@terminus-ai/app-sdk";
-import itemsCollectionOptions from "../schema";
-import { INITIAL_DATA, type DashboardItem } from "./seed";
+import { ready } from "@terminus-ai/sdk";
+import app from "../schema";
+import type { DashboardItem } from "./items";
 
 type ItemFilter = DashboardItem["type"] | "all" | "deals" | "pending";
-type ItemFields = Omit<DashboardItem, "id">;
-
-const items = db.collection<ItemFields>("items", itemsCollectionOptions);
+let live: Awaited<ReturnType<typeof app.items.live>> | undefined;
+let editingId: string | undefined;
+let busy = false;
+const openDetails = new Set<string>();
 
 declare global {
   interface Window {
@@ -19,10 +20,9 @@ declare global {
   }
 }
 
-let appData: DashboardItem[] = [...INITIAL_DATA];
+let appData: DashboardItem[] = [];
 let currentFilter: ItemFilter = "all";
-let isTerminusConnected = false;
-let receivedInitialSnapshot = false;
+
 
 function makeSvgPlaceholder(icon?: string): string {
   const safeIcon = escapeHtml(icon || "📦");
@@ -60,7 +60,10 @@ function setSyncStatus(text: string): void {
 
 function reportError(operation: string, error: unknown): void {
   console.error(`${operation} failed`, error);
-  setSyncStatus("Sync error — check console");
+  const message = error instanceof Error ? error.message : String(error);
+  setSyncStatus(operation + " failed");
+  const feedback = document.getElementById("feedback");
+  if (feedback) feedback.textContent = operation + ": " + message;
 }
 
 function normalizeImportedItem(value: unknown): DashboardItem | null {
@@ -68,7 +71,7 @@ function normalizeImportedItem(value: unknown): DashboardItem | null {
   const record = value as Record<string, unknown>;
   if (
     typeof record.id !== "string" ||
-    typeof record.title !== "string" ||
+    typeof record.title !== "string" || !record.title.trim() || !record.id.trim() ||
     (record.type !== "todo" && record.type !== "tobuy" && record.type !== "wishlist")
   ) {
     return null;
@@ -98,7 +101,8 @@ function normalizeImportedItem(value: unknown): DashboardItem | null {
 
   return {
     id: record.id,
-    title: record.title,
+    title: record.title.trim().slice(0, 300),
+    created_at: typeof record.created_at === "number" && Number.isFinite(record.created_at) ? record.created_at : undefined,
     type: record.type,
     icon: typeof record.icon === "string" ? record.icon : undefined,
     wiki_title: typeof record.wiki_title === "string" ? record.wiki_title : undefined,
@@ -117,56 +121,28 @@ function normalizeImportedItem(value: unknown): DashboardItem | null {
 async function initStore() {
   try {
     const info = await ready();
-    const live = await items.live();
-    const syncRecords = async (): Promise<void> => {
-      if (!receivedInitialSnapshot) {
-        receivedInitialSnapshot = true;
-        if (live.records.length === 0) {
-          for (const item of INITIAL_DATA) {
-            const { id, ...fields } = item;
-            await items.put(id, fields);
-          }
-          return;
-        }
-      }
-
-      appData = live.records.map((record) => ({ id: record.id, ...record.value }));
+    live = await app.items.live({ limit: 500 });
+    const records = live;
+    const syncRecords = () => {
+      appData = records.records.map((record) => ({ id: record.id, ...record.value }));
+      const pending = records.records.some((record) => record.pending);
+      setSyncStatus(pending ? "Changes pending…" : `Terminus · @${info.user?.handle ?? "connected"}`);
       renderItems();
-      void resolveAllImages();
     };
-    const handleRecordsChanged = (): void => {
-      void syncRecords().catch((error: unknown) => reportError("Loading Terminus records", error));
-    };
-    live.subscribe(handleRecordsChanged);
-    handleRecordsChanged();
-    isTerminusConnected = true;
-    setSyncStatus(info.guest ? "Terminus Guest" : `🟢 Sync: @${info.user?.handle || "Online"}`);
-  } catch (err) {
-    isTerminusConnected = false;
-    console.error("Terminus connection failed; switching to local-only mode.", err);
-    setSyncStatus("Local-only mode — Terminus unavailable");
-    try {
-      const stored = localStorage.getItem("discount_freak_items_v6");
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) appData = parsed;
-      }
-    } catch (storageError) {
-      console.error("Could not read the local backup.", storageError);
-    }
-    renderItems();
-    void resolveAllImages();
+    records.subscribe(syncRecords);
+    syncRecords();
+    document.querySelectorAll<HTMLButtonElement>(".store-action").forEach((el) => { el.disabled = false; });
+  } catch (error) {
+    reportError("Connecting to Terminus", error);
   }
 }
 
 async function persistItem(item: DashboardItem) {
-  if (isTerminusConnected) {
-    const { id, ...fields } = item;
-    await items.put(id, fields);
-  } else {
-    localStorage.setItem("discount_freak_items_v6", JSON.stringify(appData));
-    renderItems();
-  }
+  if (!live) throw new Error("Terminus is not connected.");
+  const { id, ...fields } = item;
+  // Optional backup fields may be undefined; only send JSON values.
+  const value = JSON.parse(JSON.stringify(fields)) as typeof fields;
+  await live.put(id, value);
 }
 
 function updateCounters() {
@@ -179,70 +155,6 @@ function updateCounters() {
   setTxt("cnt-todo", appData.filter((i) => i.type === "todo").length);
   setTxt("cnt-tobuy", appData.filter((i) => i.type === "tobuy").length);
   setTxt("cnt-wishlist", appData.filter((i) => i.type === "wishlist").length);
-}
-
-async function resolveAllImages() {
-  const needWiki = appData.filter((i) => !i.img && i.wiki_title);
-  if (needWiki.length > 0) {
-    const titles = needWiki.map((i) => i.wiki_title).join("|");
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=pageimages&piprop=thumbnail&pithumbsize=160&titles=${encodeURIComponent(titles)}&redirects=1&format=json&origin=*`;
-    try {
-      const res = await fetch(wikiUrl);
-      if (!res.ok) throw new Error(`Wikipedia returned HTTP ${res.status}`);
-      const data = await res.json();
-      const pages = data?.query?.pages || {};
-      const titleToThumb: Record<string, string> = {};
-      Object.values(pages).forEach((page: any) => {
-        if (page.thumbnail?.source) {
-          titleToThumb[page.title.toLowerCase()] = page.thumbnail.source;
-        }
-      });
-      const normMap: Record<string, string> = {};
-      (data?.query?.normalized || []).forEach((normalized: any) => (normMap[normalized.from] = normalized.to));
-      (data?.query?.redirects || []).forEach((redirect: any) => (normMap[redirect.from] = redirect.to));
-
-      for (const item of needWiki) {
-        let lookup = (item.wiki_title || "").replace(/_/g, " ");
-        if (item.wiki_title && normMap[item.wiki_title]) lookup = normMap[item.wiki_title];
-        if (normMap[lookup]) lookup = normMap[lookup];
-        const found = titleToThumb[lookup.toLowerCase()];
-        if (found) {
-          item.img = found;
-          const domImg = document.getElementById("img-" + item.id) as HTMLImageElement | null;
-          if (domImg) domImg.src = found;
-          await persistItem(item);
-        }
-      }
-    } catch (error) {
-      console.warn("Could not resolve Wikipedia thumbnails.", error);
-    }
-  }
-
-  const stillMissing = appData.filter((i) => !i.img && i.commons_query);
-  for (const item of stillMissing) {
-    await resolveSingleCommonsImage(item);
-  }
-}
-
-async function resolveSingleCommonsImage(item: DashboardItem) {
-  if (!item.commons_query) return;
-  const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=1&gsrsearch=${encodeURIComponent("filetype:bitmap " + item.commons_query)}&prop=imageinfo&iiprop=url&iiurlwidth=160&format=json&origin=*`;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Wikimedia Commons returned HTTP ${res.status}`);
-    const data = await res.json();
-    const pages = data?.query?.pages || {};
-    const firstPage: any = Object.values(pages)[0];
-    const thumb = firstPage?.imageinfo?.[0]?.thumburl;
-    if (thumb) {
-      item.img = thumb;
-      const domImg = document.getElementById("img-" + item.id) as HTMLImageElement | null;
-      if (domImg) domImg.src = thumb;
-      await persistItem(item);
-    }
-  } catch (error) {
-    console.warn(`Could not resolve thumbnail for "${item.title}".`, error);
-  }
 }
 
 export function renderItems() {
@@ -266,6 +178,13 @@ export function renderItems() {
     return matchType && matchSearch;
   });
 
+  if (!filtered.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = !live ? "Waiting for Terminus…" : (appData.length ? "No matching items." : "Nothing here yet. Add your first item.");
+    list.appendChild(empty);
+  }
+  filtered.sort((a, b) => Number(a.completed) - Number(b.completed) || (b.created_at ?? 0) - (a.created_at ?? 0));
   filtered.forEach((item) => {
     const row = document.createElement("div");
     row.className = `task-row ${item.completed ? "completed" : ""} ${item.deal_alert && !item.completed ? "deal-active" : ""}`;
@@ -319,8 +238,8 @@ export function renderItems() {
 
     row.innerHTML = `
       <div class="row-header">
-        <input type="checkbox" class="custom-check" ${item.completed ? "checked" : ""} data-action="toggle" data-id="${escapedId}">
-        <div class="thumb-wrapper" data-action="edit-thumb" data-id="${escapedId}" title="Click to change image">
+        <input type="checkbox" class="custom-check" ${item.completed ? "checked" : ""} aria-label="Mark ${escapeHtml(item.title)} complete" data-action="toggle" data-id="${escapedId}">
+        <div class="thumb-wrapper" >
           <img id="img-${escapedId}" src="${escapeHtml(currentSrc)}" class="item-img" alt="Item thumbnail" loading="lazy">
         </div>
         <div class="title-col">
@@ -334,11 +253,12 @@ export function renderItems() {
       <div class="row-footer">
         ${priceHtml}
         <div class="actions-group">
-          <button class="expand-btn" id="btn-exp-${escapedId}" data-action="details" data-id="${escapedId}">▼ Details</button>
+          <button class="expand-btn" id="btn-exp-${escapedId}" data-action="details" data-id="${escapedId}" aria-expanded="${openDetails.has(item.id)}">${openDetails.has(item.id) ? "▲ Less" : "▼ Details"}</button>
+          <button class="expand-btn" data-action="edit" data-id="${escapedId}">Edit</button>
           <button class="del-btn" data-action="delete" data-id="${escapedId}" title="Delete">✕</button>
         </div>
       </div>
-      <div class="row-details" id="details-${escapedId}">
+      <div class="row-details ${openDetails.has(item.id) ? "open" : ""}" id="details-${escapedId}">
         ${pricingBoxHtml}
         ${item.notes ? `<div class="item-notes-text">${escapeHtml(item.notes)}</div>` : ""}
         ${linksHtml}
@@ -366,42 +286,23 @@ document.addEventListener("click", async (e) => {
     const el = document.getElementById("details-" + id);
     if (el) {
       el.classList.toggle("open");
-      target.innerText = el.classList.contains("open") ? "▲ Less" : "▼ Details";
+      const open = el.classList.contains("open");
+      if (open) openDetails.add(id); else openDetails.delete(id);
+      target.innerText = open ? "▲ Less" : "▼ Details";
+      target.setAttribute("aria-expanded", String(open));
     }
   } else if (action === "delete") {
-    if (confirm("Delete this item?")) {
+    if (live && confirm("Delete this item?")) {
       try {
-        if (isTerminusConnected) {
-          await items.delete(id);
-        } else {
-          appData = appData.filter((i) => i.id !== id);
-          localStorage.setItem("discount_freak_items_v6", JSON.stringify(appData));
-          renderItems();
-        }
+        await live.delete(id);
+        openDetails.delete(id);
       } catch (error) {
         reportError("Deleting item", error);
       }
     }
-  } else if (action === "edit-thumb") {
-    const it = appData.find((i) => i.id === id);
-    if (!it) return;
-    const val = prompt("Enter a direct image URL or English search terms:", it.img || it.commons_query || "");
-    if (val === null) return;
-    const trimmed = val.trim();
-    const imageUrl = safeHttpUrl(trimmed);
-    if (imageUrl) {
-      try {
-        it.img = imageUrl;
-        await persistItem(it);
-        renderItems();
-      } catch (error) {
-        reportError("Updating item image", error);
-      }
-    } else if (trimmed.length > 0) {
-      it.commons_query = trimmed;
-      it.img = "";
-      void resolveSingleCommonsImage(it);
-    }
+  } else if (action === "edit") {
+    const item = appData.find((candidate) => candidate.id === id);
+    if (item) openEditor(item);
   }
 });
 
@@ -412,10 +313,13 @@ document.addEventListener("change", async (e) => {
     const it = appData.find((i) => i.id === target.dataset.id);
     if (it) {
       try {
-        it.completed = target.checked;
-        await persistItem(it);
+        target.disabled = true;
+        await persistItem({ ...it, completed: target.checked });
       } catch (error) {
+        target.checked = it.completed;
         reportError("Updating item status", error);
+      } finally {
+        target.disabled = false;
       }
     }
   }
@@ -429,60 +333,77 @@ window.setFilter = (type: ItemFilter, btn: HTMLElement) => {
 };
 
 window.renderItems = renderItems;
-window.openAddModal = () => document.getElementById("addModal")?.classList.add("active");
-window.closeAddModal = () => document.getElementById("addModal")?.classList.remove("active");
+const field = (name: string) => document.getElementById("modal" + name) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+const dialog = document.getElementById("addModal") as HTMLDialogElement;
+const form = document.getElementById("itemForm") as HTMLFormElement;
+const save = document.getElementById("saveItem") as HTMLButtonElement;
+const formError = document.getElementById("formError") as HTMLParagraphElement;
+
+function openEditor(item?: DashboardItem) {
+  if (!live || dialog.open) return;
+  editingId = item?.id;
+  field("Title").value = item?.title ?? "";
+  field("Type").value = item?.type ?? (currentFilter === "todo" || currentFilter === "tobuy" ? currentFilter : "wishlist");
+  field("Price").value = item?.price_summary ?? "";
+  field("Img").value = item?.img ?? "";
+  field("Notes").value = item?.notes ?? "";
+  field("Link").value = item?.links?.[0]?.url ?? "";
+  (field("Deal") as HTMLInputElement).checked = item?.deal_alert ?? false;
+  document.getElementById("editorTitle")!.textContent = item ? "Edit item" : "New item";
+  formError.textContent = "";
+  dialog.showModal();
+  field("Title").focus();
+}
+
+window.openAddModal = () => openEditor();
+window.closeAddModal = () => { if (!busy) dialog.close(); };
+dialog.addEventListener("cancel", (event) => { if (busy) event.preventDefault(); });
+form.addEventListener("submit", (event) => { event.preventDefault(); void window.saveNewItem(); });
 
 window.saveNewItem = async () => {
-  const titleEl = document.getElementById("modalTitle") as HTMLInputElement;
-  const typeEl = document.getElementById("modalType") as HTMLSelectElement;
-  const priceEl = document.getElementById("modalPrice") as HTMLInputElement;
-  const imgEl = document.getElementById("modalImg") as HTMLInputElement;
-  const notesEl = document.getElementById("modalNotes") as HTMLTextAreaElement;
-  const linkEl = document.getElementById("modalLink") as HTMLInputElement;
-
-  const title = titleEl.value.trim();
-  if (!title) return alert("Enter a name.");
-
-  const rawImg = imgEl.value.trim();
-  const imageUrl = safeHttpUrl(rawImg);
-  const isDirectUrl = Boolean(imageUrl);
-  const rawLink = linkEl.value.trim();
-  const linkUrl = safeHttpUrl(rawLink);
-  if (rawLink && !linkUrl) return alert("Links must start with http:// or https://.");
-
-  const newItem: DashboardItem = {
-    id: "task-" + Date.now(),
-    type: (typeEl.value as "todo" | "tobuy" | "wishlist") || "wishlist",
-    title,
-    icon: "📦",
-    img: imageUrl,
-    commons_query: !isDirectUrl && rawImg ? rawImg : title,
-    price_summary: priceEl.value.trim(),
-    deal_alert: false,
-    deal_badge: "",
-    notes: notesEl.value.trim(),
-    links: linkUrl ? [{ title: "Link", url: linkUrl }] : [],
-    completed: false
-  };
-
-  appData.unshift(newItem);
-  try {
-    await persistItem(newItem);
-  } catch (error) {
-    appData = appData.filter((item) => item.id !== newItem.id);
-    renderItems();
-    reportError("Saving item", error);
+  if (busy || !live || !form.reportValidity()) return;
+  const title = field("Title").value.trim();
+  if (!title) { formError.textContent = "Enter a name."; return; }
+  const editing = appData.find((item) => item.id === editingId);
+  if (editingId && !editing) { formError.textContent = "This item was removed."; return; }
+  const rawImg = field("Img").value.trim();
+  const rawLink = field("Link").value.trim();
+  const img = safeHttpUrl(rawImg);
+  const url = safeHttpUrl(rawLink);
+  if ((rawImg && !img) || (rawLink && !url)) {
+    formError.textContent = "Use an http:// or https:// address.";
     return;
   }
-  renderItems();
-  if (!isDirectUrl) void resolveSingleCommonsImage(newItem);
-  window.closeAddModal();
-
-  titleEl.value = "";
-  priceEl.value = "";
-  imgEl.value = "";
-  notesEl.value = "";
-  linkEl.value = "";
+  const previous = editing?.links ?? [];
+  const deal = (field("Deal") as HTMLInputElement).checked;
+  const item: DashboardItem = {
+    ...editing,
+    id: editing?.id ?? crypto.randomUUID(),
+    title,
+    type: field("Type").value as DashboardItem["type"],
+    created_at: editing?.created_at ?? Date.now(),
+    completed: editing?.completed ?? false,
+    icon: editing?.icon ?? "🎯",
+    img,
+    price_summary: field("Price").value.trim(),
+    notes: field("Notes").value.trim(),
+    deal_alert: deal,
+    deal_badge: deal ? editing?.deal_badge || "Deal" : "",
+    links: [...(url ? [{ title: previous[0]?.title ?? "Product link", url }] : []), ...previous.slice(1)],
+  };
+  busy = true;
+  save.disabled = true;
+  formError.textContent = "";
+  try {
+    await persistItem(item);
+    dialog.close();
+  } catch (error) {
+    formError.textContent = error instanceof Error ? error.message : "Could not save this item.";
+    reportError("Saving item", error);
+  } finally {
+    busy = false;
+    save.disabled = false;
+  }
 };
 
 window.exportData = () => {
@@ -497,6 +418,7 @@ window.importData = (event: Event) => {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
+  input.value = "";
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
@@ -507,21 +429,17 @@ window.importData = (event: Event) => {
       if (validItems.length !== normalized.length) {
         throw new Error("The backup contains an item with an invalid ID, title or category.");
       }
-      appData = validItems;
-      for (const item of appData) {
-        try {
-          await persistItem(item);
-        } catch (error) {
-          reportError("Importing item", error);
-          return;
-        }
+      if (!live) throw new Error("Terminus is not connected.");
+      const existing = new Set(appData.map((item) => item.id));
+      for (const item of validItems) {
+        if (existing.has(item.id)) continue;
+        await persistItem(item);
+        existing.add(item.id);
       }
-      renderItems();
-      void resolveAllImages();
-      alert("Data imported and synced successfully.");
+      document.getElementById("feedback")!.textContent = "Import finished. Existing items were kept.";
     } catch (error) {
       console.error("Import failed.", error);
-      alert("Could not import JSON. Check the file and console for details.");
+      reportError("Importing backup", error);
     }
   };
   reader.readAsText(file);
@@ -529,9 +447,20 @@ window.importData = (event: Event) => {
 
 function updateCountdowns() {
   const now = new Date();
-  const targetAli = new Date("2026-11-11T00:00:00");
-  const targetBF = new Date("2026-11-27T00:00:00");
-  const targetCM = new Date("2026-11-30T00:00:00");
+  const next = (date: (year: number) => Date) => {
+    const candidate = date(now.getFullYear());
+    const end = new Date(candidate);
+    end.setDate(end.getDate() + 1);
+    return now < end ? candidate : date(now.getFullYear() + 1);
+  };
+  const blackFriday = (year: number, daysAfter = 0) => {
+    const nov1 = new Date(year, 10, 1);
+    const thanksgiving = 22 + ((4 - nov1.getDay() + 7) % 7);
+    return new Date(year, 10, thanksgiving + 1 + daysAfter);
+  };
+  const targetAli = next((year) => new Date(year, 10, 11));
+  const targetBF = next(blackFriday);
+  const targetCM = next((year) => blackFriday(year, 3));
 
   function formatDiff(target: Date) {
     const diff = target.getTime() - now.getTime();
@@ -549,6 +478,10 @@ function updateCountdowns() {
   if (elAli) elAli.innerText = formatDiff(targetAli);
   if (elBF) elBF.innerText = formatDiff(targetBF);
   if (elCM) elCM.innerText = formatDiff(targetCM);
+  for (const [el, date] of [[elAli, targetAli], [elBF, targetBF], [elCM, targetCM]] as const) {
+    const label = el?.parentElement?.querySelector(".cd-date");
+    if (label) label.textContent = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" }).format(date);
+  }
 }
 
 setInterval(updateCountdowns, 60000);

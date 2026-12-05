@@ -25,10 +25,6 @@ export interface DashboardItem {
   notes?: string;
   links?: LinkItem[];
   completed: boolean;
+  created_at?: number;
 }
 
-const localSeedModules = import.meta.glob<{ INITIAL_DATA: DashboardItem[] }>("./seed.local.ts", {
-  eager: true
-});
-
-export const INITIAL_DATA = localSeedModules["./seed.local.ts"]?.INITIAL_DATA ?? [];

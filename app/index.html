@@ -2,11 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Discount Maniac Wishlist | Smart Shopping & To-Do</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg: #070a12;
@@ -426,11 +423,6 @@
     }
     .action-link:hover { background: rgba(56, 189, 248, 0.2); }
 
-    .modal-overlay {
-      position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(4px);
-      display: none; justify-content: center; align-items: center; z-index: 100; padding: 1rem;
-    }
-    .modal-overlay.active { display: flex; }
     .modal-card {
       background: var(--surface);
       border: 1px solid var(--surface-border);
@@ -448,6 +440,14 @@
     }
     .form-control:focus { outline: none; border-color: var(--accent); }
     textarea.form-control { min-height: 60px; resize: vertical; }
+    .empty { color: var(--text-muted); padding: 1.4rem; text-align: center; border: 1px dashed var(--surface-border); border-radius: 0.6rem; }
+    #feedback, #formError { color: #fda4af; margin-bottom: 0.5rem; }
+    #feedback:empty, #formError:empty { display: none; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    dialog#addModal { position: fixed; inset: 0; margin: auto; width: min(94vw, 460px); max-height: 90dvh; padding: 0; border: 0; background: transparent; color: var(--text); }
+    dialog#addModal::backdrop { background: rgb(0 0 0 / 65%); }
+    dialog#addModal .modal-card { width: 100%; }
+    .thumb-wrapper { cursor: default; }
   </style>
 </head>
 <body>
@@ -459,10 +459,10 @@
       <span class="brand-badge" id="syncStatus">Connecting to Terminus…</span>
     </div>
     <div class="header-actions">
-      <button class="btn btn-primary" onclick="openAddModal()">＋ Add item</button>
-      <button class="btn" onclick="exportData()">💾 Export backup</button>
-      <button class="btn" onclick="document.getElementById('importInput').click()">📥 Import</button>
-      <input type="file" id="importInput" style="display:none" onchange="importData(event)">
+      <button class="btn btn-primary store-action" disabled onclick="openAddModal()">＋ Add item</button>
+      <button class="btn store-action" disabled onclick="exportData()">💾 Export backup</button>
+      <button class="btn store-action" disabled onclick="document.getElementById('importInput').click()">📥 Import</button>
+      <input type="file" id="importInput" accept=".json,application/json" style="display:none" onchange="importData(event)">
     </div>
   </header>
 
@@ -499,17 +499,18 @@
       <button class="tab-btn" onclick="setFilter('wishlist', this)">Wishlist (<span id="cnt-wishlist">0</span>)</button>
       <button class="tab-btn" onclick="setFilter('pending', this)">Incomplete</button>
     </div>
-    <input type="text" class="search-input" id="searchBox" placeholder="Quick search..." oninput="renderItems()">
+    <input type="search" aria-label="Search items" class="search-input" id="searchBox" placeholder="Quick search..." oninput="renderItems()">
   </div>
 
+  <p id="feedback" role="status"></p>
   <div class="task-list" id="taskList"></div>
 </div>
 
-<div class="modal-overlay" id="addModal">
-  <div class="modal-card">
-    <h2>New item</h2>
+<dialog id="addModal" aria-labelledby="editorTitle">
+  <form class="modal-card" id="itemForm">
+    <h2 id="editorTitle">New item</h2>
     <div class="form-group">
-      <label>Category</label>
+      <label for="modalType">Category</label>
       <select id="modalType" class="form-control">
         <option value="todo">To-Do (Tasks / Routine)</option>
         <option value="tobuy">To-Buy (Supplies / Shopping)</option>
@@ -517,31 +518,33 @@
       </select>
     </div>
     <div class="form-group">
-      <label>Item or task name</label>
-      <input type="text" id="modalTitle" class="form-control" placeholder="e.g. Ninja air fryer">
+      <label for="modalTitle">Item or task name</label>
+      <input type="text" id="modalTitle" maxlength="300" required class="form-control" placeholder="e.g. Ninja air fryer">
     </div>
     <div class="form-group">
-      <label>Image search keywords or URL</label>
-      <input type="text" id="modalImg" class="form-control" placeholder="e.g. air fryer or https://...">
+      <label for="modalImg">Image URL (optional)</label>
+      <input type="text" id="modalImg" maxlength="1000" class="form-control" placeholder="https://...">
     </div>
     <div class="form-group">
-      <label>Price / Estimate</label>
-      <input type="text" id="modalPrice" class="form-control" placeholder="e.g. 775 zł (Smart)">
+      <label for="modalPrice">Price / Estimate</label>
+      <input type="text" id="modalPrice" maxlength="150" class="form-control" placeholder="e.g. 775 zł (Smart)">
     </div>
     <div class="form-group">
-      <label>Notes & Details</label>
-      <textarea id="modalNotes" class="form-control" placeholder="Specs, dimensions, things to watch for..."></textarea>
+      <label for="modalNotes">Notes & Details</label>
+      <textarea id="modalNotes" maxlength="3000" class="form-control" placeholder="Specs, dimensions, things to watch for..."></textarea>
     </div>
     <div class="form-group">
-      <label>Link</label>
-      <input type="text" id="modalLink" class="form-control" placeholder="https://...">
+      <label for="modalLink">Link</label>
+      <input type="text" id="modalLink" maxlength="1000" class="form-control" placeholder="https://...">
     </div>
+    <div class="form-group"><label><input id="modalDeal" type="checkbox"> Flag as a deal</label></div>
+    <p id="formError" role="alert"></p>
     <div style="display:flex; justify-content: flex-end; gap:0.5rem; margin-top:0.4rem;">
-      <button class="btn" onclick="closeAddModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="saveNewItem()">Save</button>
+      <button type="button" class="btn" onclick="closeAddModal()">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="saveItem">Save</button>
     </div>
-  </div>
-</div>
+  </form>
+</dialog>
 
 <script type="module" src="/src/main.ts"></script>
 </body>
